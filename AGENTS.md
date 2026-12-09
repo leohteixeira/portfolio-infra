@@ -13,5 +13,6 @@ own their images and `compose.production.yaml`.
 - Never commit `*.tfvars`, `backend.hcl`, Terraform state or `/etc/portfolio` content.
 - Production commands run on the host, never through a development container's Docker daemon.
 - Images are built on the arm64 host; every pulled image must publish linux/arm64.
-- Checks: `python3 -m unittest test_portfolio.py`; in `terraform/oci`, `terraform fmt -check`
-  and `terraform validate` after `terraform init -backend=false`.
+- Checks: `gitleaks git --redact`, `python3 -m unittest test_portfolio.py`; in `terraform/oci`,
+  `terraform fmt -check` and `terraform validate` after `terraform init -backend=false`. Lefthook
+  runs them (`lefthook install`): gitleaks on staged files before each commit, everything before push.

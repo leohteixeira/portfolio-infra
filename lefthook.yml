@@ -1,0 +1,28 @@
+# Git hooks for portfolio-infra.
+#
+# gitleaks and Terraform are pinned in the Dev Container image, so the hooks call them
+# directly. The pre-push gate matches .github/workflows/ci.yml.
+min_version: 2.1.6
+assert_lefthook_installed: true
+
+pre-commit:
+  jobs:
+    - name: secrets
+      run: gitleaks git --pre-commit --staged --redact --no-banner
+
+pre-push:
+  parallel: false
+  jobs:
+    - name: secrets-history
+      run: gitleaks git --redact --no-banner
+
+    - name: operator
+      run: python3 -m unittest test_portfolio.py
+
+    - name: terraform
+      root: terraform/oci/
+      run: |
+        set -eu
+        terraform fmt -check -recursive
+        terraform init -backend=false -input=false >/dev/null
+        terraform validate

@@ -1,0 +1,8 @@
+title = "Portfolio infrastructure secret scanning"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Provider checksums in the Terraform lockfile"
+paths = ['''(^|/)\.terraform\.lock\.hcl$''']
