@@ -1,0 +1,248 @@
+name: portfolio-infra
+
+x-runtime: &runtime
+  restart: unless-stopped
+  labels:
+    portfolio.production: "true"
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+      labels: portfolio.production,com.docker.compose.project,com.docker.compose.service
+
+services:
+  volume-init:
+    image: busybox:1.37.0
+    command: [sh, -ec, 'chown 10001:10001 /tempo /loki']
+    volumes:
+      - tempo_data:/tempo
+      - loki_data:/loki
+    network_mode: none
+
+  caddy:
+    <<: *runtime
+    image: caddy:2.10.2-alpine
+    mem_limit: 128m
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-leohteixeira.com}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [edge, telemetry]
+
+  postgres:
+    <<: *runtime
+    image: portfolio/postgres:18-postgis-3
+    build: ./postgres
+    mem_limit: 1g
+    environment:
+      POSTGRES_USER: portfolio_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run ./portfolio init}
+      POSTGRES_DB: postgres
+    command: [postgres, -c, shared_buffers=192MB, -c, max_connections=160]
+    volumes:
+      # PostgreSQL 18 images keep PGDATA under /var/lib/postgresql/18/docker. A new volume name
+      # keeps the former PostgreSQL 17 data directory untouched for rollback.
+      - postgres18_data:/var/lib/postgresql
+    networks:
+      data:
+        # The second alias keeps the existing protected Real Estate DSN valid.
+        aliases: [portfolio-postgres, portfolio-rei-postgres]
+    healthcheck:
+      # TCP on purpose: first initialization runs a temporary socket-only server, so a socket
+      # probe would report healthy before initialization finishes.
+      test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U portfolio_admin -d postgres']
+      # Every probe is a docker exec; at 5s the probes of the whole host cost more CPU than the
+      # idle services. Probe fast only while starting, so deployments still wait briefly.
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+      start_interval: 2s
+
+  rei-storage:
+    <<: *runtime
+    profiles: [real-estate-intelligence]
+    image: public.ecr.aws/y9w4h2u9/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
+    cpus: 0.25
+    mem_limit: 512m
+    pids_limit: 128
+    environment:
+      MINIO_ROOT_USER: rei_storage_admin
+      MINIO_ROOT_PASSWORD: ${REI_STORAGE_PASSWORD:-}
+      MINIO_BROWSER: "off"
+    command: [server, /data]
+    volumes:
+      - rei_storage_data:/data
+    networks:
+      data:
+        aliases: [portfolio-rei-storage]
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, 'http://localhost:9000/minio/health/live']
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+      start_interval: 2s
+
+  rabbitmq:
+    <<: *runtime
+    image: rabbitmq:4.1.4-management-alpine
+    hostname: portfolio-rabbitmq
+    mem_limit: 512m
+    environment:
+      RABBITMQ_DEFAULT_USER: portfolio_admin
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Run ./portfolio init}
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: '-rabbit vm_memory_high_watermark {absolute,268435456} +S 2:2'
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    networks:
+      data:
+        aliases: [portfolio-rabbitmq]
+    healthcheck:
+      # A TCP check on the AMQP listener: rabbitmq-diagnostics boots an Erlang VM per probe,
+      # which cost about a quarter of a core and timed out whenever the host was short on CPU.
+      test: [CMD, nc, -z, 127.0.0.1, "5672"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 180s
+      start_interval: 5s
+
+  elasticsearch:
+    <<: *runtime
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+    mem_limit: 1536m
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "true"
+      xpack.security.http.ssl.enabled: "false"
+      xpack.security.transport.ssl.enabled: "false"
+      xpack.ml.enabled: "false"
+      ingest.geoip.downloader.enabled: "false"
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:?Run ./portfolio init}
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    networks:
+      data:
+        aliases: [portfolio-elasticsearch]
+    healthcheck:
+      test: [CMD-SHELL, 'curl -fsS -u "elastic:$$ELASTIC_PASSWORD" "http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=3s" >/dev/null'] # gitleaks:allow (environment reference)
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 300s
+      start_interval: 5s
+
+  collector:
+    <<: *runtime
+    image: otel/opentelemetry-collector-contrib:0.136.0
+    user: "0:0"
+    mem_limit: 256m
+    environment:
+      GOMEMLIMIT: 192MiB
+      GOMAXPROCS: "2"
+    labels:
+      portfolio.production: "false"
+    command: [--config=/etc/otelcol/config.yaml]
+    volumes:
+      - ./observability/collector.yaml:/etc/otelcol/config.yaml:ro
+      - ${DOCKER_LOG_DIR:-/var/lib/docker/containers}:/var/lib/docker/containers:ro
+      - collector_data:/var/lib/otelcol
+    networks:
+      telemetry:
+        aliases: [portfolio-collector]
+    depends_on: [loki, tempo]
+
+  prometheus:
+    <<: *runtime
+    image: prom/prometheus:v3.6.0
+    mem_limit: 384m
+    command:
+      - --config.file=/etc/prometheus/prometheus.yaml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=2GB
+    volumes:
+      - ./observability/prometheus.yaml:/etc/prometheus/prometheus.yaml:ro
+      - prometheus_data:/prometheus
+    networks: [telemetry]
+
+  loki:
+    <<: *runtime
+    image: grafana/loki:3.5.5
+    mem_limit: 384m
+    command: [-config.file=/etc/loki/config.yaml]
+    volumes:
+      - ./observability/loki.yaml:/etc/loki/config.yaml:ro
+      - loki_data:/loki
+    networks: [telemetry]
+    depends_on:
+      volume-init:
+        condition: service_completed_successfully
+
+  tempo:
+    <<: *runtime
+    image: grafana/tempo:2.9.0
+    mem_limit: 1536m
+    cpus: 0.25
+    command: [-config.file=/etc/tempo/config.yaml]
+    volumes:
+      - ./observability/tempo.yaml:/etc/tempo/config.yaml:ro
+      - tempo_data:/var/tempo
+    networks: [telemetry]
+    depends_on:
+      volume-init:
+        condition: service_completed_successfully
+
+  grafana:
+    <<: *runtime
+    image: grafana/grafana:12.2.0
+    mem_limit: 256m
+    environment:
+      GF_SERVER_ROOT_URL: ${SITE_URL:-https://leohteixeira.com}/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_SERVER_PROTOCOL: http
+      GF_SECURITY_ADMIN_USER: portfolio_admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?Run ./portfolio init}
+      GF_SECURITY_SECRET_KEY: ${GRAFANA_SECRET_KEY:?Run ./portfolio init}
+      GF_SECURITY_COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    networks:
+      edge:
+        aliases: [portfolio-grafana]
+      telemetry: {}
+
+networks:
+  edge:
+    name: portfolio-edge
+  data:
+    name: portfolio-data
+  telemetry:
+    name: portfolio-telemetry
+
+volumes:
+  caddy_data:
+  caddy_config:
+  postgres18_data:
+  rabbitmq_data:
+  elasticsearch_data:
+  collector_data:
+  prometheus_data:
+  loki_data:
+  tempo_data:
+  grafana_data:
+  rei_storage_data:

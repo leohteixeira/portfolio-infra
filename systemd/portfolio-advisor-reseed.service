@@ -1,0 +1,8 @@
+[Unit]
+Description=Reseed the Advisor Radar demo data
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/srv/portfolio/portfolio-infra/portfolio reseed advisor-radar

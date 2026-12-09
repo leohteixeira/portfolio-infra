@@ -1,0 +1,780 @@
+#!/usr/bin/env python3
+"""Operate independent portfolio Compose projects on the production host."""
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent
+# Application repositories are sibling checkouts of this repository.
+APPS_DIR = Path(os.environ.get('PORTFOLIO_APPS_DIR', ROOT.parent))
+CONFIG = Path(os.environ.get('PORTFOLIO_CONFIG_DIR', '/etc/portfolio'))
+BACKUPS = Path(os.environ.get('PORTFOLIO_BACKUP_DIR', '/var/backups/portfolio'))
+APPS = {'landing': 'portifolio-landing-page', 'fleet-pulse': 'fleet-pulse', 'advisor-radar': 'advisor-radar'}
+DATABASES = ['fleet_pulse', 'advisor_account_sim', 'advisor_advisory', 'advisor_triage', 'advisor_cases']
+WRITERS = {'fleet-pulse': ['app'], 'advisor-radar': ['bff', 'account-sim', 'advisory', 'triage', 'cases', 'timeline-indexer']}
+DEPENDENCIES = ['postgres', 'rabbitmq', 'elasticsearch', 'loki', 'tempo', 'collector', 'prometheus', 'grafana']
+
+
+def run(args, *, capture=False, data=None, output=None, env=None):
+    result = subprocess.run([str(a) for a in args], input=data,
+                            stdout=output if output is not None else (subprocess.PIPE if capture else None),
+                            check=True, env=env)
+    return result.stdout.decode().strip() if capture else ''
+
+
+def read_conf(name):
+    path = CONFIG / f'{name}.conf'
+    if path.stat().st_mode & 0o077:
+        raise RuntimeError(f'{path} must have permissions 0600')
+    values = {}
+    for line in path.read_text().splitlines():
+        if line and not line.startswith('#'):
+            key, value = line.split('=', 1)
+            values[key] = value
+    return values
+
+
+def write_conf(name, values):
+    path = CONFIG / f'{name}.conf'
+    tmp = path.with_suffix('.conf.tmp')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as out:
+        for key, value in values.items():
+            if '\n' in str(value) or '\r' in str(value):
+                raise RuntimeError(f'Invalid multiline configuration: {key}')
+            out.write(f'{key}={value}\n')
+    tmp.replace(path)
+
+
+def compose(name, *args, **kwargs):
+    repo = {'real-estate-intelligence': 'real-estate-intelligence',
+            'keycloak': 'portifolio-shared-keycloak'}.get(name) or APPS.get(name)
+    file = ROOT / 'compose.yaml' if name == 'infra' else APPS_DIR / repo / 'compose.production.yaml'
+    files = ['-f', file]
+    if name == 'real-estate-intelligence':
+        conf = read_conf(name)
+        if rei_release_mode(conf) == 'manual':
+            files += ['-f', file.with_name('compose.production.manual.yaml')]
+        # Compose's inherited environment otherwise overrides the protected env-file.
+        kwargs['env'] = {**os.environ, **conf, 'COMPOSE_DISABLE_ENV_FILE': '1', 'COMPOSE_ENV_FILES': ''}
+    return run(['docker', 'compose', '--env-file', CONFIG / f'{name}.conf', *files, *args], **kwargs)
+
+
+def sql(query, db='postgres', *, output=None):
+    return compose('infra', 'exec', '-T', 'postgres', 'psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1',
+                   '-U', 'portfolio_admin', '-d', db, data=query.encode(), capture=output is None, output=output)
+
+
+def require_host():
+    if Path('/.dockerenv').exists():
+        raise RuntimeError('Run this command on the production host, not inside a development container.')
+    if os.geteuid() != 0:
+        raise RuntimeError('Run with sudo on the production host; configuration and backups are root-owned.')
+    run(['docker', 'compose', 'version'], capture=True)
+    run(['docker', 'info', '--format', '{{.Name}}'], capture=True)
+
+
+def init():
+    CONFIG.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if (CONFIG / 'infra.conf').exists():
+        for name in ['infra', *APPS]:
+            read_conf(name)
+        return
+    volumes = run(['docker', 'volume', 'ls', '-q', '--filter', 'label=com.docker.compose.project=portfolio-infra'], capture=True)
+    if volumes:
+        raise RuntimeError('Existing production volumes found. Recover /etc/portfolio from backup before proceeding.')
+    token = lambda: secrets.token_hex(24)
+    infra = {'SITE_ADDRESS': 'leohteixeira.com', 'SITE_URL': 'https://leohteixeira.com',
+             'POSTGRES_PASSWORD': token(), 'RABBITMQ_PASSWORD': token(), 'ELASTIC_PASSWORD': token(),
+             'GRAFANA_PASSWORD': token(), 'GRAFANA_SECRET_KEY': token(), 'ADVISOR_BROKER_PASSWORD': token(),
+             'ADVISOR_ELASTIC_PASSWORD': token(), 'FLEET_DB_PASSWORD': token(),
+             'ACCOUNT_SIM_DB_PASSWORD': token(), 'ADVISORY_DB_PASSWORD': token(),
+             'TRIAGE_DB_PASSWORD': token(), 'CASES_DB_PASSWORD': token()}
+    docker_root = run(['docker', 'info', '--format', '{{.DockerRootDir}}'], capture=True)
+    infra['DOCKER_LOG_DIR'] = f'{docker_root}/containers'
+    dsn = lambda role, password, db: f'postgres://{role}:{password}@portfolio-postgres:5432/{db}?sslmode=disable'
+    write_conf('landing', {'IMAGE_TAG': 'unbuilt', 'SITE_URL': infra['SITE_URL'],
+                          'CONTACT_EMAIL': '', 'LINKEDIN_URL': '', 'GITHUB_URL': 'https://github.com/leohteixeira'})
+    write_conf('fleet-pulse', {'IMAGE_TAG': 'unbuilt', 'DATABASE_URL': dsn('fleet_pulse', infra['FLEET_DB_PASSWORD'], 'fleet_pulse'),
+                             'AUDIT_HASH_SECRET': token(), 'CALENDAR_RATE': '4h/s'})
+    advisor = {'IMAGE_TAG': 'unbuilt', 'AI_GATEWAY_API_KEY': '',
+               'BROKER_URL': f"amqp://advisor:{infra['ADVISOR_BROKER_PASSWORD']}@portfolio-rabbitmq:5672/advisor-radar",
+               'ELASTICSEARCH_URL': f"http://advisor:{infra['ADVISOR_ELASTIC_PASSWORD']}@portfolio-elasticsearch:9200"}
+    for key in ['ACCOUNT_SIM', 'ADVISORY', 'TRIAGE', 'CASES']:
+        role = 'advisor_' + key.lower()
+        advisor[key + '_DATABASE_URL'] = dsn(role, infra[key + '_DB_PASSWORD'], role)
+    write_conf('advisor-radar', advisor)
+    # Commit the complete configuration set last. Partial initialization never starts services.
+    write_conf('infra', infra)
+    print(f'Configuration generated in {CONFIG}; no credentials printed.')
+
+
+def check():
+    for app, repo in APPS.items():
+        if not (APPS_DIR / repo / 'compose.production.yaml').exists():
+            raise RuntimeError(f'Missing repository: {repo}')
+    if shutil.disk_usage(ROOT).free < 10 * 1024**3:
+        raise RuntimeError('At least 10 GiB of free disk space is required for builds and persistent services.')
+    memory = int(Path('/proc/meminfo').read_text().split('MemTotal:')[1].split()[0])
+    if memory < 7 * 1024**2:
+        raise RuntimeError('This configuration requires at least 7 GiB of host memory.')
+    count = int(Path('/proc/sys/vm/max_map_count').read_text())
+    if count < 262144:
+        raise RuntimeError('Set vm.max_map_count=262144 or higher persistently on the host before starting Elasticsearch.')
+    # Allow only our existing proxy to hold the public ports on repeated deployments.
+    proxy_ids = compose('infra', 'ps', '-q', 'caddy', capture=True).splitlines()
+    if not proxy_ids:
+        for port in (80, 443):
+            with socket.socket() as sock:
+                sock.bind(('0.0.0.0', port))
+    for name in ['infra', *APPS]:
+        compose(name, 'config', '--quiet')
+    print('Host resources, public ports and Compose configuration checked.')
+
+
+def prepare_kernel():
+    if int(Path('/proc/sys/vm/max_map_count').read_text()) < 262144:
+        Path('/etc/sysctl.d/90-portfolio.conf').write_text('vm.max_map_count=262144\n')
+        run(['sysctl', '-p', '/etc/sysctl.d/90-portfolio.conf'])
+
+
+def elastic_request(path, payload):
+    conf = read_conf('infra')
+    fields = {'url': 'http://localhost:9200' + path, 'user': 'elastic:' + conf['ELASTIC_PASSWORD'],
+              'request': 'PUT', 'header': 'Content-Type: application/json', 'data': json.dumps(payload)}
+    curl_config = ''.join(k + ' = ' + json.dumps(v) + '\n' for k, v in fields.items())
+    compose('infra', 'exec', '-T', 'elasticsearch', 'curl', '-fsS', '--config', '-', data=curl_config.encode(), capture=True)
+
+
+def provision():
+    conf = read_conf('infra')
+    passwords = dict(zip(DATABASES, [conf['FLEET_DB_PASSWORD'], conf['ACCOUNT_SIM_DB_PASSWORD'],
+                                   conf['ADVISORY_DB_PASSWORD'], conf['TRIAGE_DB_PASSWORD'], conf['CASES_DB_PASSWORD']]))
+    new_advisor = True
+    for db, password in passwords.items():
+        if not re.fullmatch('[a-f0-9]{48}', password):
+            raise RuntimeError('Database passwords must be the generated 48-character hexadecimal values.')
+        if sql(f"SELECT 1 FROM pg_roles WHERE rolname='{db}';") != '1':
+            sql(f"CREATE ROLE {db} LOGIN PASSWORD '{password}';")
+        exists = sql(f"SELECT 1 FROM pg_database WHERE datname='{db}';") == '1'
+        if db.startswith('advisor_') and exists:
+            # Interrupted provisioning can leave empty databases before the bootstrap marker.
+            if sql("SELECT count(*) FROM pg_tables WHERE schemaname='public';", db) != '0':
+                new_advisor = False
+        if not exists:
+            sql(f'CREATE DATABASE {db} OWNER {db};')
+        sql(f'REVOKE CONNECT ON DATABASE {db} FROM PUBLIC; GRANT CONNECT ON DATABASE {db} TO {db};')
+    sql('CREATE TABLE IF NOT EXISTS portfolio_bootstrap (name text PRIMARY KEY, status text NOT NULL);')
+    status = 'new' if new_advisor else 'ready'
+    sql(f"INSERT INTO portfolio_bootstrap VALUES ('advisor-radar','{status}') ON CONFLICT DO NOTHING;")
+    # Dedicated vhost; the application user has no management/admin tag.
+    broker_script = '''read -r password
+rabbitmqctl list_vhosts -q name | grep -Fxq advisor-radar || rabbitmqctl add_vhost advisor-radar
+if rabbitmqctl list_users -q | cut -f1 | grep -Fxq advisor; then
+  rabbitmqctl change_password advisor "$password"
+else
+  rabbitmqctl add_user advisor "$password"
+fi
+rabbitmqctl set_permissions -p advisor-radar advisor '.*' '.*' '.*'
+'''
+    compose('infra', 'exec', '-T', 'rabbitmq', 'sh', '-ec', broker_script,
+            data=(conf['ADVISOR_BROKER_PASSWORD'] + '\n').encode(), capture=True)
+    elastic_request('/_security/role/advisor_timeline', {'cluster': [], 'indices': [
+        {'names': ['customer-timeline'], 'privileges': ['create_index', 'write', 'read', 'view_index_metadata']} ]})
+    elastic_request('/_security/user/advisor', {'password': conf['ADVISOR_ELASTIC_PASSWORD'], 'roles': ['advisor_timeline']})
+    # Single-node replicas would remain permanently unassigned. This preserves any existing index.
+    elastic_request('/_index_template/advisor_timeline', {'index_patterns': ['customer-timeline'],
+                    'template': {'settings': {'number_of_shards': 1, 'number_of_replicas': 0}}})
+    print('Databases, broker vhost and Elasticsearch credentials provisioned.')
+
+
+@contextlib.contextmanager
+def pause_writers(apps=None, resume_on_error=True, resume_on_success=True):
+    running = {}
+    failed = False
+    try:
+        for app, services in {**WRITERS, 'real-estate-intelligence': ['api', 'worker']}.items():
+            if app == 'real-estate-intelligence' and apps is None:
+                continue
+            if apps is not None and app not in apps:
+                continue
+            active = compose(app, 'ps', '--status', 'running', '--services', capture=True).splitlines()
+            running[app] = [s for s in services if s in active]
+            if running[app]:
+                compose(app, 'stop', '-t', '20', *running[app])
+        yield
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        for app, services in running.items():
+            if services and (resume_on_error if failed else resume_on_success):
+                compose(app, 'start', *services)
+
+
+def backup():
+    stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    destination = BACKUPS / stamp
+    destination.mkdir(parents=True, mode=0o700)
+    with pause_writers():
+        # Databases of projects deployed outside this tool, once they exist.
+        shared = [db for db in ('keycloak', 'baliza')
+                  if sql(f"SELECT 1 FROM pg_database WHERE datname='{db}';") == '1']
+        for db in ['postgres', *DATABASES, *shared]:
+            # The PostGIS image installs its extensions into the postgres database; restoring
+            # their configuration rows onto a fresh server would collide. Only the table is data.
+            scope = ['--table=public.portfolio_bootstrap'] if db == 'postgres' else []
+            with (destination / f'{db}.dump').open('wb') as out:
+                compose('infra', 'exec', '-T', 'postgres', 'pg_dump', '-U', 'portfolio_admin', '-Fc', *scope, db, output=out)
+        with (destination / 'roles.sql').open('wb') as out:
+            compose('infra', 'exec', '-T', 'postgres', 'pg_dumpall', '-U', 'portfolio_admin', '--globals-only', output=out)
+        shutil.copytree(CONFIG, destination / 'configuration')
+    (destination / 'COMPLETE').touch(mode=0o600)
+    print(f'Consistent local PostgreSQL backup: {destination}')
+    return destination
+
+
+def restore(directory):
+    directory = Path(directory).resolve()
+    if not (directory / 'COMPLETE').exists():
+        raise RuntimeError('Backup is incomplete; restore refused.')
+    # Restore only onto an empty installation; never replace live data implicitly.
+    for db in DATABASES:
+        if sql("SELECT count(*) FROM pg_tables WHERE schemaname='public';", db) != '0':
+            raise RuntimeError(f'{db} is not empty. Restore onto a separate empty installation.')
+    with pause_writers():
+        for db in DATABASES:
+            compose('infra', 'exec', '-T', 'postgres', 'pg_restore', '-U', 'portfolio_admin',
+                    '--exit-on-error', '-d', db, data=(directory / f'{db}.dump').read_bytes())
+        sql('DROP TABLE IF EXISTS portfolio_bootstrap;')
+        compose('infra', 'exec', '-T', 'postgres', 'pg_restore', '-U', 'portfolio_admin', '--exit-on-error',
+                '-d', 'postgres', data=(directory / 'postgres.dump').read_bytes())
+    print('Databases restored. Deploy applications using image revisions matching the backup.')
+
+
+def deploy(app, rollback=False):
+    conf = read_conf(app)
+    previous = conf.get('IMAGE_TAG', 'unbuilt')
+    if rollback:
+        tag = conf.get('PREVIOUS_IMAGE_TAG')
+        if not tag or tag == 'unbuilt':
+            raise RuntimeError(f'No previous image recorded for {app}.')
+    else:
+        repo = APPS_DIR / APPS[app]
+        revision = run(['git', '-c', f'safe.directory={repo}', '-C', repo, 'rev-parse', '--short=12', 'HEAD'], capture=True)
+        tag = revision + '-' + dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M%S')
+    candidate = dict(conf, IMAGE_TAG=tag)
+    write_conf(app, candidate)
+    activation_started = False
+    try:
+        if not rollback:
+            compose(app, 'build', *( ['bff', 'web'] if app == 'advisor-radar' else [] ))
+        if app in WRITERS:
+            if previous != 'unbuilt':
+                write_conf(app, conf)
+                try:
+                    backup()
+                finally:
+                    write_conf(app, candidate)
+            activation_started = True
+            with pause_writers([app], resume_on_error=False):
+                if app == 'advisor-radar':
+                    if not rollback:
+                        compose(app, 'run', '--rm', '--no-deps', 'db', '/app/bin/db', 'migrate')
+                    if sql("SELECT status FROM portfolio_bootstrap WHERE name='advisor-radar';") == 'new':
+                        compose(app, 'run', '--rm', '--no-deps', 'db', '/app/bin/db', 'seed')
+                        sql("UPDATE portfolio_bootstrap SET status='ready' WHERE name='advisor-radar';")
+                compose(app, 'up', '-d', '--no-build', '--wait', '--wait-timeout', '240')
+        else:
+            compose(app, 'up', '-d', '--no-build', '--wait', '--wait-timeout', '240')
+    except BaseException:
+        try:
+            if activation_started:
+                compose(app, 'stop', '-t', '20')
+        finally:
+            write_conf(app, conf)
+        print(f'{app}: deployment failed; configuration restored to {previous}. Inspect status before retrying.', file=sys.stderr)
+        raise
+    candidate['PREVIOUS_IMAGE_TAG'] = previous
+    write_conf(app, candidate)
+    print(f'{app}: deployed {tag}')
+
+
+def reseed(app):
+    """Return the Advisor Radar demo to its seed state.
+
+    The seed stamps the cast relative to the moment it runs, so an unattended
+    demo ages into an all-overdue queue. Stopping the writers first also clears
+    the BFF's in-memory board and rate limits.
+    """
+    if app != 'advisor-radar':
+        raise RuntimeError('Only advisor-radar has reseedable demo data.')
+    if read_conf(app).get('IMAGE_TAG', 'unbuilt') == 'unbuilt':
+        raise RuntimeError('advisor-radar is not deployed; nothing to reseed.')
+    with pause_writers([app]):
+        compose(app, 'run', '--rm', '--no-deps', 'db', '/app/bin/db', 'seed')
+    print(f'{app}: demo data reseeded')
+
+
+def validate():
+    for name in ['infra', *APPS]:
+        read_conf(name)
+        compose(name, 'config', '--quiet')
+    compose('infra', 'run', '--rm', '--no-deps', 'caddy', 'caddy', 'validate', '--config', '/etc/caddy/Caddyfile')
+
+
+def smoke():
+    origin = read_conf('infra')['SITE_URL'].rstrip('/')
+    projects = ['advisor-radar', 'fleet-pulse', 'opensource-project-intelligence',
+                'real-estate-intelligence', 'cybersecurity-intelligence']
+    paths = ['/en', '/pt', '/en/index.md', '/pt/index.md', '/llms.txt', '/sitemap.xml',
+             '/fleet-pulse/healthz', '/fleet-pulse/api/vehicles', '/advisor-radar/fila',
+             '/advisor-radar/client-pov', '/advisor-radar/embed/sdui',
+             '/advisor-radar/v1/client-pov/customers', '/grafana/login']
+    paths += [f'/{lang}/projects/{project}{suffix}' for lang in ['en', 'pt']
+              for project in projects for suffix in ['', '/index.md']]
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+    opener = urllib.request.build_opener(NoRedirect)
+    for path in ['/advisor-radar', '/advisor-radar/']:
+        try:
+            opener.open(origin + path, timeout=5)
+        except urllib.error.HTTPError as response:
+            if response.code != 308 or response.headers.get('Location') != '/pt/projects/advisor-radar':
+                raise RuntimeError(f'Unexpected presentation redirect: {path}') from None
+        else:
+            raise RuntimeError(f'Missing presentation redirect: {path}')
+    for path in paths:
+        for attempt in range(30):
+            try:
+                with urllib.request.urlopen(origin + path, timeout=5) as response:
+                    if response.status != 200:
+                        raise RuntimeError('Unexpected HTTP status')
+                    if '/api/' in path or '/v1/' in path:
+                        if 'application/json' not in response.headers.get('Content-Type', ''):
+                            raise RuntimeError('API returned a non-JSON response')
+                    if path.endswith('/index.md') and 'text/markdown' not in response.headers.get('Content-Type', ''):
+                        raise RuntimeError('Markdown returned an unexpected content type')
+                    response.read(1024)
+                break
+            except (OSError, RuntimeError):
+                if attempt == 29:
+                    raise RuntimeError(f'Public smoke check failed: {path}') from None
+                time.sleep(2)
+    print('Public presentations, Markdown, exact redirects, application routes, APIs and Grafana checks passed.')
+
+
+# Scoped Real Estate operations deliberately do not join APPS or DEPENDENCIES:
+# existing global commands must never start this application implicitly.
+REI = 'real-estate-intelligence'
+REI_SERVICES = ['postgres', 'rei-storage', 'rabbitmq', 'loki', 'tempo', 'collector']
+
+
+def rei_release_mode(conf):
+    mode = conf.get('REI_RELEASE_MODE', 'registry')
+    if mode not in ['registry', 'manual']:
+        raise RuntimeError('REI_RELEASE_MODE must be registry or manual in protected configuration.')
+    return mode
+
+
+def rei_config():
+    infra = read_conf('infra')
+    existing = (CONFIG / f'{REI}.conf').exists()
+    if not existing:
+        volumes = run(['docker', 'volume', 'ls', '-q', '--filter',
+                       'name=portfolio-infra_rei_'], capture=True)
+        if volumes:
+            raise RuntimeError('Real Estate volumes exist; recover protected configuration before initialization.')
+        token = lambda: secrets.token_hex(24)
+        infra.update(REI_STORAGE_PASSWORD=token(), REI_DATABASE_PASSWORD=token(),
+                     REI_BROKER_PASSWORD=token())
+        write_conf('infra', infra)
+        app = {'REI_IMAGE_REPOSITORY': 'ghcr.io/leohteixeira/real-estate-intelligence',
+               'REI_RELEASE_COMMIT': 'unbuilt', 'REI_RELEASE_MODE': 'registry',
+               'DATABASE_URL': f"postgres://rei_app:{infra['REI_DATABASE_PASSWORD']}@portfolio-postgres:5432/real_estate_intelligence",
+               'RABBITMQ_URL': f"amqp://rei_app:{infra['REI_BROKER_PASSWORD']}@portfolio-rabbitmq:5672/real-estate-intelligence",
+               'ASK_DISPATCH_SECRET': token(), 'AI_INTERNAL_TOKEN': token(), 'ANTHROPIC_API_KEY': '',
+               'OBJECT_STORE_ENDPOINT': 'http://portfolio-rei-storage:9000',
+               'OBJECT_STORE_REGION': 'us-east-1', 'OBJECT_STORE_BUCKET': 'rei-snapshots',
+               'OBJECT_STORE_ACCESS_KEY_ID': 'rei_snapshots', 'OBJECT_STORE_SECRET_ACCESS_KEY': token(),
+               'SNAPSHOT_ENCRYPTION_KEY_ID': 'rei-snapshots-v1',
+               'SNAPSHOT_ENCRYPTION_KEY_BASE64': __import__('base64').b64encode(secrets.token_bytes(32)).decode()}
+        for image in ['MIGRATE', 'API', 'WORKER', 'AI', 'WEB']:
+            app[f'REI_{image}_DIGEST'] = ''
+        write_conf(REI, app)
+    else:
+        read_conf(REI)
+        # Earlier installs still hold REI_POSTGRES_PASSWORD from the former dedicated server; unused.
+        if not all(infra.get(key) for key in ['REI_STORAGE_PASSWORD', 'REI_DATABASE_PASSWORD',
+                                            'REI_BROKER_PASSWORD']):
+            raise RuntimeError('Incomplete Real Estate infrastructure configuration; recover it without rotating live credentials.')
+    print('Real Estate protected configuration prepared; set release identities and runtime gateway key privately.')
+
+
+def rei_provision():
+    infra, app = read_conf('infra'), read_conf(REI)
+    for key in ['REI_DATABASE_PASSWORD', 'REI_BROKER_PASSWORD']:
+        if not re.fullmatch('[a-f0-9]{48}', infra[key]):
+            raise RuntimeError('Real Estate generated passwords must remain hexadecimal.')
+    if sql("SELECT 1 FROM pg_roles WHERE rolname='rei_app';") != '1':
+        sql(f"CREATE ROLE rei_app LOGIN PASSWORD '{infra['REI_DATABASE_PASSWORD']}';")
+    if sql("SELECT 1 FROM pg_database WHERE datname='real_estate_intelligence';") != '1':
+        # The product is developed and tested on the musl (Alpine) image, where text collation
+        # is byte order; C.UTF-8 keeps that ordering on this glibc server.
+        sql("CREATE DATABASE real_estate_intelligence OWNER rei_app TEMPLATE template0 LOCALE 'C.UTF-8';")
+    sql('REVOKE CONNECT ON DATABASE real_estate_intelligence FROM PUBLIC; GRANT CONNECT ON DATABASE real_estate_intelligence TO rei_app;')
+    broker = '''read -r password
+rabbitmqctl list_vhosts -q name | grep -Fx real-estate-intelligence >/dev/null || rabbitmqctl add_vhost real-estate-intelligence
+if rabbitmqctl list_users -q | cut -f1 | grep -Fx rei_app >/dev/null; then
+  rabbitmqctl change_password rei_app "$password"
+else
+  rabbitmqctl add_user rei_app "$password"
+fi
+rabbitmqctl set_user_tags rei_app
+rabbitmqctl set_permissions -p real-estate-intelligence rei_app '.*' '.*' '.*'
+'''
+    compose('infra', 'exec', '-T', 'rabbitmq', 'sh', '-ec', broker,
+            data=(infra['REI_BROKER_PASSWORD'] + '\n').encode(), capture=True)
+    # The exact original MinIO server image already contains mc. No extra image or download.
+    policy = json.dumps({'Version': '2012-10-17', 'Statement': [
+        {'Effect': 'Allow', 'Action': ['s3:GetBucketLocation', 's3:ListBucket'],
+         'Resource': ['arn:aws:s3:::rei-snapshots']},
+        {'Effect': 'Allow', 'Action': ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'],
+         'Resource': ['arn:aws:s3:::rei-snapshots/*']}]})
+    storage = '''umask 077
+read -r password
+read -r application_password
+read -r policy
+config=$(mktemp -d /tmp/rei-mc.XXXXXX)
+trap 'rm -rf "$config"' EXIT
+mc --config-dir "$config" alias set owned http://localhost:9000 rei_storage_admin "$password" >/dev/null
+mc --config-dir "$config" mb --ignore-existing owned/rei-snapshots >/dev/null
+mc --config-dir "$config" anonymous set none owned/rei-snapshots >/dev/null
+mc --config-dir "$config" admin user add owned rei_snapshots "$application_password" >/dev/null
+printf '%s' "$policy" > "$config/policy.json"
+mc --config-dir "$config" admin policy create owned rei-snapshots "$config/policy.json" >/dev/null
+mc --config-dir "$config" admin policy attach owned rei-snapshots --user rei_snapshots >/dev/null
+mc --config-dir "$config" alias set application http://localhost:9000 rei_snapshots "$application_password" >/dev/null
+mc --config-dir "$config" stat application/rei-snapshots >/dev/null
+'''
+    compose('infra', 'exec', '-T', 'rei-storage', 'sh', '-ec', storage,
+            data=(infra['REI_STORAGE_PASSWORD'] + '\n' + app['OBJECT_STORE_SECRET_ACCESS_KEY'] + '\n' + policy + '\n').encode(), capture=True)
+    print('Real Estate database, broker vhost and private snapshot bucket credentials provisioned.')
+
+
+def rei_backup():
+    manual = rei_release_mode(read_conf(REI)) == 'manual'
+    stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    destination = BACKUPS / f'rei-{stamp}'
+    destination.mkdir(parents=True, mode=0o700)
+    with pause_writers([REI]):
+        # A published event is not replayed from outbox after restore. Prove the dedicated
+        # broker cut is empty, including retry/dead-letter queues, before preserving data.
+        drain = 'Drain owned work through the existing worker, then stop API/worker and recheck; never purge messages.'
+        try:
+            vhost = urllib.parse.unquote(urllib.parse.urlsplit(read_conf(REI)['RABBITMQ_URL']).path[1:])
+            if not vhost or vhost == '/':
+                raise ValueError('A dedicated application vhost is required.')
+            queues = json.loads(compose('infra', 'exec', '-T', 'rabbitmq', 'rabbitmqctl',
+                'list_queues', '--quiet', '--vhost', vhost, 'name', 'messages_ready',
+                'messages_unacknowledged', '--formatter', 'json', capture=True))
+            if not isinstance(queues, list) or any(
+                not isinstance(queue, dict) or not isinstance(queue.get('name'), str) or not queue['name']
+                or any(type(queue.get(field)) is not int or queue[field] < 0
+                       for field in ['messages_ready', 'messages_unacknowledged'])
+                for queue in queues
+            ):
+                raise ValueError('Invalid queue counts.')
+        except (KeyError, ValueError, TypeError, subprocess.CalledProcessError) as exc:
+            raise RuntimeError('Cannot verify an empty Real Estate broker vhost; backup refused. ' + drain) from exc
+        if any(queue['messages_ready'] or queue['messages_unacknowledged'] for queue in queues):
+            raise RuntimeError('Real Estate broker backlog prevents backup. ' + drain)
+        with (destination / 'database.dump').open('wb') as out:
+            compose('infra', 'exec', '-T', 'postgres', 'pg_dump', '-U', 'portfolio_admin',
+                    '-Fc', 'real_estate_intelligence', output=out)
+        with (destination / 'roles.sql').open('wb') as out:
+            compose('infra', 'exec', '-T', 'postgres', 'pg_dumpall', '-U', 'portfolio_admin',
+                    '--globals-only', output=out)
+        # Verify actual restore semantics, including object owners, on an owned empty database.
+        verify_db = 'rei_verify_' + secrets.token_hex(6)
+        sql(f'CREATE DATABASE {verify_db};')
+        try:
+            compose('infra', 'exec', '-T', 'postgres', 'pg_restore', '-U', 'portfolio_admin',
+                    '--exit-on-error', '-d', verify_db, data=(destination / 'database.dump').read_bytes(), capture=True)
+            sql('SELECT count(*) FROM pg_namespace;', verify_db)
+        finally:
+            sql(f'DROP DATABASE {verify_db};')
+        # Filesystem archive is taken while the dedicated object store is stopped. Restart only
+        # if it was running; never archive an actively mutating MinIO volume.
+        active = compose('infra', 'ps', '--status', 'running', '--services', capture=True).splitlines()
+        storage_id = compose('infra', 'ps', '-a', '-q', 'rei-storage', capture=True).strip()
+        if not storage_id:
+            raise RuntimeError('Dedicated storage is absent; complete backup refused.')
+        if 'rei-storage' in active:
+            compose('infra', 'stop', 'rei-storage')
+        try:
+            with (destination / 'snapshots.tar').open('wb') as out:
+                run(['docker', 'run', '--rm', *(['--pull', 'never'] if manual else []), '--network', 'none', '--volumes-from', storage_id + ':ro',
+                     '--entrypoint', 'tar', 'busybox:1.37.0',
+                     '-C', '/data', '-cf', '-', '.'], output=out)
+            run(['tar', '-tf', destination / 'snapshots.tar'], capture=True)
+        finally:
+            if 'rei-storage' in active:
+                compose('infra', 'up', '-d', '--no-deps', '--no-recreate', *(['--pull', 'never'] if manual else []), '--wait', '--wait-timeout', '240', 'rei-storage')
+        shutil.copytree(CONFIG, destination / 'configuration')
+        shutil.copy2(ROOT / 'caddy/Caddyfile', destination / 'Caddyfile')
+        identities = {}
+        for project in ['infra', 'landing', REI]:
+            ids = compose(project, 'ps', '-a', '-q', capture=True).splitlines()
+            for container in ids:
+                identities[container] = json.loads(run(['docker', 'inspect', '--format',
+                    '{"image":{{json .Config.Image}},"id":{{json .Image}}}', container], capture=True))
+        (destination / 'images.json').write_text(json.dumps(identities, indent=2) + '\n')
+    hashes = {}
+    for name in ['database.dump', 'roles.sql', 'snapshots.tar', 'images.json', 'Caddyfile']:
+        with (destination / name).open('rb') as handle:
+            hashes[name] = __import__('hashlib').file_digest(handle, 'sha256').hexdigest()
+    (destination / 'sha256.json').write_text(json.dumps(hashes, indent=2) + '\n')
+    (destination / 'COMPLETE').touch(mode=0o600)
+    print(f'Verified PostgreSQL restore and private snapshot backup: {destination}')
+    return destination
+
+
+def rei_deploy():
+    conf = read_conf(REI)
+    mode = rei_release_mode(conf)
+    revision = conf.get('REI_RELEASE_COMMIT', '')
+    if not re.fullmatch('[a-f0-9]{40}', revision):
+        raise RuntimeError('Record the full release revision before deployment.')
+    for image in ['migrate', 'api', 'worker', 'ai', 'web']:
+        if not re.fullmatch('[a-f0-9]{64}', conf.get(f'REI_{image.upper()}_DIGEST', '')):
+            raise RuntimeError('Every release image requires a 64-character SHA-256 identity.')
+    compose(REI, 'config', '--quiet')
+    if mode == 'registry':
+        compose(REI, 'pull')
+    for image in ['migrate', 'api', 'worker', 'ai', 'web']:
+        identity = conf[f'REI_{image.upper()}_DIGEST']
+        if mode == 'manual':
+            reference = f'sha256:{identity}'
+            try:
+                observed = json.loads(run(['docker', 'image', 'inspect', '--format',
+                    '{"id":{{json .Id}},"revision":{{json (index .Config.Labels "org.opencontainers.image.revision")}}}',
+                    reference], capture=True))
+            except (subprocess.CalledProcessError, ValueError) as exc:
+                raise RuntimeError('Required manual release image is absent or invalid; deployment refused.') from exc
+            if not isinstance(observed, dict) or observed.get('id') != reference or observed.get('revision') != revision:
+                raise RuntimeError('Manual image ID or OCI revision does not match the recorded release.')
+        else:
+            label = run(['docker', 'image', 'inspect', '--format',
+                         '{{index .Config.Labels "org.opencontainers.image.revision"}}',
+                         f"{conf['REI_IMAGE_REPOSITORY']}/{image}@sha256:{identity}"], capture=True)
+            if label != revision:
+                raise RuntimeError('Published image revision does not match the gated release.')
+    # Pause only this app and hold it stopped on failure after migration begins.
+    with pause_writers([REI], resume_on_error=False, resume_on_success=False):
+        backup_path = rei_backup()
+        try:
+            compose(REI, 'run', '--rm', '--no-deps', *(['--pull', 'never'] if mode == 'manual' else []), 'migrations')
+            compose(REI, 'up', '-d', '--no-build', '--no-deps', *(['--pull', 'never'] if mode == 'manual' else []), '--wait', '--wait-timeout', '240',
+                    'api', 'worker', 'ai', 'web')
+        except BaseException:
+            compose(REI, 'stop', 'api', 'worker')
+            raise
+    print(f'Real Estate activated at {revision}; pre-migration backup {backup_path}. Validate proxy separately.')
+
+
+def rei_proxy():
+    # Validate the actual candidate bytes before touching the live Caddy process.
+    compose('infra', 'exec', '-T', 'caddy', 'caddy', 'validate', '--config', '/etc/caddy/Caddyfile', capture=True)
+    for service in ['api', 'worker', 'ai', 'web']:
+        container = compose(REI, 'ps', '-q', service, capture=True).strip()
+        if not container or run(['docker', 'inspect', '--format', '{{.State.Health.Status}}', container], capture=True) != 'healthy':
+            raise RuntimeError('All Real Estate services must be healthy before proxy reload.')
+    compose('infra', 'exec', '-T', 'caddy', 'caddy', 'reload', '--config', '/etc/caddy/Caddyfile', capture=True)
+    print('Healthy Real Estate web confirmed; validated scoped Caddy configuration reloaded.')
+
+
+# Shared Keycloak (sibling checkout portifolio-shared-keycloak) at auth.leohteixeira.com. Scoped like
+# Real Estate: global `up` never starts it. Its database lives in the shared PostgreSQL.
+KEYCLOAK = 'keycloak'
+KEYCLOAK_SECRETS = ['KC_DB_PASSWORD', 'KC_BOOTSTRAP_ADMIN_PASSWORD', 'BALIZA_WEB_CLIENT_SECRET',
+                    'CYBERSECURITY_CLIENT_SECRET', 'OPENSOURCE_CLIENT_SECRET', 'REAL_ESTATE_CLIENT_SECRET']
+
+
+def keycloak_config():
+    if (CONFIG / f'{KEYCLOAK}.conf').exists():
+        conf = read_conf(KEYCLOAK)
+        if not all(re.fullmatch('[a-f0-9]{48}', conf.get(key, '')) for key in KEYCLOAK_SECRETS):
+            raise RuntimeError('Incomplete Keycloak configuration; recover it without rotating live credentials.')
+        print('Keycloak protected configuration already present; nothing rotated.')
+        return
+    if sql("SELECT 1 FROM pg_database WHERE datname='keycloak';") == '1':
+        raise RuntimeError('Keycloak database exists; recover keycloak.conf from backup before proceeding.')
+    write_conf(KEYCLOAK, {'IMAGE_TAG': 'unbuilt', **{key: secrets.token_hex(24) for key in KEYCLOAK_SECRETS}})
+    print('Keycloak protected configuration generated; no credentials printed.')
+
+
+def keycloak_provision():
+    password = read_conf(KEYCLOAK)['KC_DB_PASSWORD']
+    if not re.fullmatch('[a-f0-9]{48}', password):
+        raise RuntimeError('Keycloak database password must remain the generated hexadecimal value.')
+    if sql("SELECT 1 FROM pg_roles WHERE rolname='keycloak';") != '1':
+        sql(f"CREATE ROLE keycloak LOGIN PASSWORD '{password}';")
+    if sql("SELECT 1 FROM pg_database WHERE datname='keycloak';") != '1':
+        sql('CREATE DATABASE keycloak OWNER keycloak;')
+    sql('REVOKE CONNECT ON DATABASE keycloak FROM PUBLIC; GRANT CONNECT ON DATABASE keycloak TO keycloak;')
+    print('Dedicated Keycloak database and role provisioned.')
+
+
+def keycloak_backup():
+    stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    destination = BACKUPS / f'keycloak-{stamp}'
+    destination.mkdir(parents=True, mode=0o700)
+    # pg_dump reads one MVCC snapshot; Keycloak keeps serving sign-ins meanwhile.
+    with (destination / 'keycloak.dump').open('wb') as out:
+        compose('infra', 'exec', '-T', 'postgres', 'pg_dump', '-U', 'portfolio_admin', '-Fc', 'keycloak', output=out)
+    with (destination / 'roles.sql').open('wb') as out:
+        compose('infra', 'exec', '-T', 'postgres', 'pg_dumpall', '-U', 'portfolio_admin', '--globals-only', output=out)
+    compose('infra', 'exec', '-T', 'postgres', 'pg_restore', '--list',
+            data=(destination / 'keycloak.dump').read_bytes(), capture=True)
+    shutil.copy2(CONFIG / f'{KEYCLOAK}.conf', destination / f'{KEYCLOAK}.conf')
+    (destination / 'COMPLETE').touch(mode=0o600)
+    print(f'Keycloak database backup: {destination}')
+    return destination
+
+
+def keycloak_deploy():
+    conf = read_conf(KEYCLOAK)
+    previous = conf.get('IMAGE_TAG', 'unbuilt')
+    repo = APPS_DIR / 'portifolio-shared-keycloak'
+    revision = run(['git', '-c', f'safe.directory={repo}', '-C', repo, 'rev-parse', '--short=12', 'HEAD'], capture=True)
+    candidate = dict(conf, IMAGE_TAG=revision + '-' + dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M%S'))
+    write_conf(KEYCLOAK, candidate)
+    env = {**os.environ, 'REVISION': revision}
+    try:
+        compose(KEYCLOAK, 'build', env=env)
+        if previous != 'unbuilt':
+            # A Keycloak upgrade migrates the schema forward; rolling it back needs this dump.
+            keycloak_backup()
+        compose(KEYCLOAK, 'up', '-d', '--no-build', '--wait', '--wait-timeout', '300', env=env)
+    except BaseException:
+        write_conf(KEYCLOAK, conf)
+        if previous != 'unbuilt':
+            compose(KEYCLOAK, 'up', '-d', '--no-build', '--wait', '--wait-timeout', '300')
+        print(f'keycloak: deployment failed; configuration restored to {previous}.', file=sys.stderr)
+        raise
+    candidate['PREVIOUS_IMAGE_TAG'] = previous
+    write_conf(KEYCLOAK, candidate)
+    print(f"keycloak: deployed {candidate['IMAGE_TAG']}")
+
+
+def keycloak_proxy():
+    compose('infra', 'exec', '-T', 'caddy', 'caddy', 'validate', '--config', '/etc/caddy/Caddyfile', capture=True)
+    container = compose(KEYCLOAK, 'ps', '-q', 'keycloak', capture=True).strip()
+    if not container or run(['docker', 'inspect', '--format', '{{.State.Health.Status}}', container], capture=True) != 'healthy':
+        raise RuntimeError('Keycloak must be healthy before proxy reload.')
+    compose('infra', 'exec', '-T', 'caddy', 'caddy', 'reload', '--config', '/etc/caddy/Caddyfile', capture=True)
+    print('Healthy Keycloak confirmed; validated Caddy configuration reloaded.')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=['init', 'check', 'services', 'up', 'deploy', 'rollback', 'reseed', 'status', 'logs', 'backup', 'restore', 'validate', 'smoke', 'rei-config', 'rei-services', 'rei-provision', 'rei-backup', 'rei-deploy', 'rei-proxy', 'keycloak-config', 'keycloak-provision', 'keycloak-backup', 'keycloak-deploy', 'keycloak-proxy'])
+    parser.add_argument('target', nargs='?')
+    args = parser.parse_args()
+    os.umask(0o077)
+    if args.command != 'validate':
+        require_host()
+    if args.command in ['up', 'init', 'services']:
+        init()
+    if args.command == 'init':
+        return
+    # Serialize deploy, migration and backup operations across terminals.
+    lock = CONFIG / 'operation.lock'
+    with lock.open('a') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.command == 'rei-config':
+            rei_config()
+        elif args.command == 'rei-services':
+            rei_config()
+            compose('infra', 'up', '-d', '--wait', '--wait-timeout', '300', *REI_SERVICES)
+        elif args.command == 'rei-provision':
+            rei_provision()
+        elif args.command == 'rei-backup':
+            rei_backup()
+        elif args.command == 'rei-deploy':
+            rei_deploy()
+        elif args.command == 'rei-proxy':
+            rei_proxy()
+        elif args.command in ['keycloak-config', 'keycloak-provision']:
+            # Starts only the shared PostgreSQL; other dependencies stay as they are.
+            compose('infra', 'up', '-d', '--no-deps', '--wait', '--wait-timeout', '240', 'postgres')
+            keycloak_config() if args.command == 'keycloak-config' else keycloak_provision()
+        elif args.command == 'keycloak-backup':
+            keycloak_backup()
+        elif args.command == 'keycloak-deploy':
+            keycloak_deploy()
+        elif args.command == 'keycloak-proxy':
+            keycloak_proxy()
+        elif args.command == 'check':
+            check()
+        elif args.command == 'validate':
+            validate()
+        elif args.command in ['up', 'services']:
+            prepare_kernel()
+            check()
+            compose('infra', 'up', '-d', '--wait', '--wait-timeout', '300', *DEPENDENCIES)
+            provision()
+            if args.command == 'services':
+                return
+            for app in ['fleet-pulse', 'advisor-radar', 'landing']:
+                deploy(app)
+            validate()
+            compose('infra', 'up', '-d', 'caddy')
+            compose('infra', 'exec', '-T', 'caddy', 'caddy', 'reload', '--config', '/etc/caddy/Caddyfile')
+            smoke()
+        elif args.command in ['deploy', 'rollback']:
+            if args.target not in APPS:
+                parser.error('target must be landing, fleet-pulse or advisor-radar')
+            deploy(args.target, rollback=args.command == 'rollback')
+        elif args.command == 'reseed':
+            reseed(args.target)
+        elif args.command in ['status', 'logs']:
+            names = [args.target] if args.target else ['infra', *APPS]
+            for name in names:
+                if name not in ['infra', *APPS, REI, KEYCLOAK]:
+                    parser.error('unknown project')
+                compose(name, *(['ps'] if args.command == 'status' else ['logs', '--tail', '100']))
+        elif args.command == 'backup':
+            backup()
+        elif args.command == 'smoke':
+            smoke()
+        elif args.command == 'restore':
+            if not args.target:
+                parser.error('restore requires a complete backup directory')
+            restore(args.target)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        # Never print CalledProcessError: its argv can contain private configuration.
+        print('Operation failed: ' + (str(exc) if not isinstance(exc, subprocess.CalledProcessError)
+                                     else 'a subprocess failed; see its output above.'), file=sys.stderr)
+        sys.exit(1)

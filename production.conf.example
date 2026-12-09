@@ -1,0 +1,15 @@
+# Reference only. Run sudo ./portfolio init to generate actual credentials.
+# Generated configuration lives in /etc/portfolio/*.conf, with permissions 0600.
+# Edit public settings before the first deployment; never commit generated files.
+# infra.conf:
+SITE_ADDRESS=leohteixeira.com
+SITE_URL=https://leohteixeira.com
+DOCKER_LOG_DIR=/var/lib/docker/containers
+# landing.conf supports CONTACT_EMAIL, LINKEDIN_URL and GITHUB_URL.
+# landing.conf also supports the Veranico demo and source links (empty shows "not configured");
+# the demo origin also serves the map embed, whose frame-ancestors must allow SITE_URL:
+#   PROJECT_VERANICO_LIVE_URL=https://veranico.leohteixeira.com
+#   PROJECT_VERANICO_REPO_URL=https://github.com/leohteixeira/veranico
+# advisor-radar.conf supports optional AI_GATEWAY_API_KEY (heuristic when empty).
+# fleet-pulse.conf supports CALENDAR_RATE (default 4h/s).
+# IMAGE_TAG and PREVIOUS_IMAGE_TAG are maintained by the deployment command.

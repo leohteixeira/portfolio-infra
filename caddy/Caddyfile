@@ -1,0 +1,66 @@
+{
+	metrics
+	servers {
+		protocols h1 h2
+	}
+}
+
+{$SITE_ADDRESS:leohteixeira.com} {
+	encode zstd gzip
+	log {
+		output stdout
+		format json
+	}
+	redir /fleet-pulse /fleet-pulse/ 308
+	@advisorPresentation path /advisor-radar /advisor-radar/
+	redir @advisorPresentation /pt/projects/advisor-radar 308
+	@reiPresentation path /real-estate-intelligence /real-estate-intelligence/
+	redir @reiPresentation /en/projects/real-estate-intelligence 308
+	redir /grafana /grafana/ 308
+
+	handle_path /fleet-pulse/* {
+		reverse_proxy fleet-pulse-app:8300
+	}
+	handle_path /advisor-radar/* {
+		@api path /v1 /v1/*
+		handle @api {
+			reverse_proxy advisor-bff:8400
+		}
+		handle {
+			reverse_proxy advisor-web:8080
+		}
+	}
+	handle /real-estate-intelligence/* {
+		reverse_proxy real-estate-web:3200 {
+			flush_interval -1
+		}
+	}
+	handle /grafana/* {
+		reverse_proxy portfolio-grafana:3000
+	}
+	redir /baliza /baliza/ 308
+	handle_path /baliza/* {
+		reverse_proxy baliza-app:8500
+	}
+	handle {
+		reverse_proxy portfolio-landing:3400
+	}
+}
+
+# Shared Keycloak (repos/portifolio-shared-keycloak). Administration and the master realm
+# are reachable only through an SSH tunnel, never through this public host.
+{$AUTH_SITE_ADDRESS:auth.leohteixeira.com} {
+	encode zstd gzip
+	log {
+		output stdout
+		format json
+	}
+	@admin path /admin /admin/* /realms/master /realms/master/*
+	respond @admin 404
+	reverse_proxy shared-keycloak:8080
+}
+
+# Metrics only. The administrative API remains on container loopback.
+:9090 {
+	metrics /metrics
+}

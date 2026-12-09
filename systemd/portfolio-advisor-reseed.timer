@@ -1,0 +1,11 @@
+[Unit]
+Description=Reseed the Advisor Radar demo data every second day
+
+[Timer]
+# Odd days of the month at 07:00 UTC (04:00 in São Paulo). A 31-day month runs
+# on the 31st and again on the 1st, so the interval is never longer than 48 hours.
+OnCalendar=*-*-01/2 07:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
