@@ -1,0 +1,5 @@
+tenancy_ocid       = "ocid1.tenancy.oc1..<id>"
+region             = "sa-saopaulo-1"
+ssh_public_key     = "ssh-ed25519 AAAA... operator"
+admin_cidrs        = ["203.0.113.10/32"]
+budget_alert_email = "you@example.com"

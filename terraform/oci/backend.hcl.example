@@ -1,0 +1,5 @@
+# terraform init -backend-config=backend.hcl
+namespace = "<object-storage-namespace>" # oci os ns get
+bucket    = "portfolio-tfstate"
+key       = "portfolio-infra/terraform.tfstate"
+region    = "sa-saopaulo-1"

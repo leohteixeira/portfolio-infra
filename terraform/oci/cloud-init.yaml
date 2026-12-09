@@ -1,0 +1,55 @@
+#cloud-config
+# Rendered by Terraform templatefile(): shell variables are written as $${name}.
+package_update: true
+packages: [ca-certificates, curl, git, python3, netfilter-persistent]
+
+write_files:
+  - path: /etc/sysctl.d/90-portfolio.conf
+    content: |
+      vm.max_map_count=262144
+  # Docker keeps images, containers and named volumes on the data volume.
+  - path: /etc/docker/daemon.json
+    content: |
+      {"data-root": "/mnt/data/docker"}
+  - path: /etc/systemd/system/docker.service.d/data-volume.conf
+    content: |
+      [Unit]
+      RequiresMountsFor=/mnt/data
+  - path: /usr/local/sbin/portfolio-data-volume
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # Terraform attaches the volume after the instance starts: wait for it, format it only
+      # when it has no filesystem, and mount it with the persistent paths bound onto it.
+      set -eu
+      device=${data_device}
+      for _ in $(seq 1 180); do [ -e "$${device}" ] && break; sleep 5; done
+      [ -e "$${device}" ] || { echo "data volume $${device} not attached" >&2; exit 1; }
+      blkid "$${device}" >/dev/null || mkfs.ext4 -L portfolio-data "$${device}"
+      mkdir -p /mnt/data /etc/portfolio /var/backups/portfolio
+      grep -q '^LABEL=portfolio-data ' /etc/fstab || cat >>/etc/fstab <<'FSTAB'
+      LABEL=portfolio-data /mnt/data ext4 defaults,nofail 0 2
+      /mnt/data/etc-portfolio /etc/portfolio none bind,nofail,x-systemd.requires-mounts-for=/mnt/data 0 0
+      /mnt/data/backups /var/backups/portfolio none bind,nofail,x-systemd.requires-mounts-for=/mnt/data 0 0
+      FSTAB
+      mount /mnt/data
+      install -d -m 0700 /mnt/data/etc-portfolio /mnt/data/backups
+      mkdir -p /mnt/data/docker
+      systemctl daemon-reload
+      mount /etc/portfolio
+      mount /var/backups/portfolio
+
+runcmd:
+  # Oracle images reject every inbound and forwarded packet except SSH; the VCN security list
+  # is the firewall, so allow the public listeners and forwarded container traffic.
+  - sed -i '/-j REJECT --reject-with icmp-host-prohibited/d' /etc/iptables/rules.v4
+  - netfilter-persistent reload
+  - sysctl --system
+  - /usr/local/sbin/portfolio-data-volume
+  - install -m 0755 -d /etc/apt/keyrings
+  - curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  - sh -c 'echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $${VERSION_CODENAME}) stable" > /etc/apt/sources.list.d/docker.list'
+  - apt-get update
+  - DEBIAN_FRONTEND=noninteractive apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  - systemctl enable --now docker
+  - install -d -m 0755 /srv/portfolio
